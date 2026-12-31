@@ -24,8 +24,9 @@
 - **Cinema / Non-Intrusive Auto-Hide Mode (โหมดดูหนัง/ไม่รบกวน):**
   - Collapses to a single subtle translucent button (`⊕`) and **hides the dead-zone mask** while watching videos or using apps.
   - Tapping `⊕` expands the navigation bar and displays the translucent dead-zone overlay together, then auto-collapses again after **4 seconds** of inactivity.
-- **1-Tap Instant Rotation Control (หมุนจอทันทีใน 1 แตะ):**
-  - Single tap on `↻` immediately rotates away from the current orientation (`0° → 180° → Portrait`); **long-press `↻`** returns to 4-way full sensor auto-rotate.
+- **Smart Auto-Rotate & 1-Second Hold Lock (หมุนจออัตโนมัติ + กดค้าง 1 วิ เพื่อล็อก):**
+  - Single tap on `↻` immediately rotates the screen **without permanently locking** — physically turning/tilting your device automatically resumes 4-way auto-rotation.
+  - **Press & hold `↻` for 1 second** to lock the screen at the current orientation (the `↻` button highlights in **sky-blue** so you can immediately tell rotation is locked); hold `↻` for 1 second again to unlock back to auto-rotate.
 - **Privacy-First & Ultra-Lightweight:**
   - **Zero `INTERNET` permission** — 100% offline, no ads, no analytics, no tracking.
   - `canRetrieveWindowContent="false"` — cannot read screen text or passwords.
@@ -35,7 +36,7 @@
 
 ## Quick Start / วิธีใช้งานง่าย ๆ 3 ขั้นตอน
 
-1. **Install `SafeTouchBar-v0.6.apk`** and open **SafeTouch Bar**. *(ติดตั้งไฟล์ APK แล้วเปิดแอป)*
+1. **Install `SafeTouchBar-v0.7.apk`** and open **SafeTouch Bar**. *(ติดตั้งไฟล์ APK แล้วเปิดแอป)*
 2. Tap **1. เปิดสิทธิ์ Accessibility Service** → enable **SafeTouch Bar (Smart Nav)**. *(เปิดสิทธิ์เพื่อให้กดปุ่ม Back / Home / Recents / แจ้งเตือนได้)*
 3. Tap **2. สแกนหาจุดบอดบนหน้าจอ** → rub your finger across the screen → tap **บันทึก** (or press **Volume Up**). *(ลากนิ้วระบายทั่วจอแล้วบันทึก)*
 
@@ -74,7 +75,7 @@ export ANDROID_SDK_ROOT=/path/to/android-sdk
 bash build.sh
 ```
 
-Output: `SafeTouchBar-v0.6.apk` (~33 KB, signed v1 + v2 for Android 5.0–15+ compatibility).
+Output: `SafeTouchBar-v0.7.apk` (~35 KB, signed v1 + v2 for Android 5.0–15+ compatibility).
 
 ---
 

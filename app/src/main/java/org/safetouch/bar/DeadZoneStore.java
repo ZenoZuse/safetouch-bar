@@ -24,9 +24,6 @@ public final class DeadZoneStore {
 
     public static final int ROT_SYSTEM = 0;
     public static final int ROT_FULL_SENSOR = 1;
-    public static final int ROT_REVERSE_LANDSCAPE = 2;
-    public static final int ROT_PORTRAIT = 3;
-    public static final int ROT_LANDSCAPE = 4;
 
     private static final String PREFS = "safetouch_prefs";
     private static final String KEY_DEAD_MAP = "dead_map_v1";
@@ -34,7 +31,9 @@ public final class DeadZoneStore {
     private static final String KEY_BAR_ENABLED = "bar_enabled";
     private static final String KEY_MASK_ENABLED = "mask_enabled";
     private static final String KEY_MASK_ALPHA = "mask_alpha";
-    private static final String KEY_ROTATION_MODE = "rotation_mode";
+    private static final String KEY_ROTATION_MODE = "rotation_mode_v2";
+    private static final String KEY_ROTATION_LOCKED = "rotation_locked_v2";
+    private static final String KEY_LOCKED_ORIENTATION = "locked_orientation_v2";
     private static final String KEY_EDGE_OVERRIDE = "edge_override";
     private static final String KEY_AUTO_HIDE_MODE = "auto_hide_mode";
     private static final String KEY_KEYBOARD_MASK = "keyboard_mask_enabled";
@@ -145,8 +144,24 @@ public final class DeadZoneStore {
     public int getMaskAlpha() { return prefs.getInt(KEY_MASK_ALPHA, 92); }
     public void setMaskAlpha(int a) { prefs.edit().putInt(KEY_MASK_ALPHA, a).apply(); }
 
-    public int getRotationMode() { return prefs.getInt(KEY_ROTATION_MODE, ROT_SYSTEM); }
-    public void setRotationMode(int mode) { prefs.edit().putInt(KEY_ROTATION_MODE, mode).apply(); }
+    /** Default unlocked rotation mode is 4-way full sensor auto-rotate. */
+    public int getRotationMode() {
+        int raw = prefs.getInt(KEY_ROTATION_MODE, ROT_FULL_SENSOR);
+        return (raw == ROT_SYSTEM) ? ROT_SYSTEM : ROT_FULL_SENSOR;
+    }
+    public void setRotationMode(int mode) {
+        prefs.edit().putInt(KEY_ROTATION_MODE, (mode == ROT_SYSTEM) ? ROT_SYSTEM : ROT_FULL_SENSOR).apply();
+    }
+
+    public boolean isRotationLocked() { return prefs.getBoolean(KEY_ROTATION_LOCKED, false); }
+    public void setRotationLocked(boolean locked) { prefs.edit().putBoolean(KEY_ROTATION_LOCKED, locked).apply(); }
+
+    public int getLockedOrientation() {
+        return prefs.getInt(KEY_LOCKED_ORIENTATION, android.content.pm.ActivityInfo.SCREEN_ORIENTATION_LOCKED);
+    }
+    public void setLockedOrientation(int activityInfoOrientation) {
+        prefs.edit().putInt(KEY_LOCKED_ORIENTATION, activityInfoOrientation).apply();
+    }
 
     public int getEdgeOverride() { return prefs.getInt(KEY_EDGE_OVERRIDE, EDGE_AUTO); }
     public void setEdgeOverride(int edge) { prefs.edit().putInt(KEY_EDGE_OVERRIDE, edge).apply(); }

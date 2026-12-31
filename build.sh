@@ -55,7 +55,7 @@ if [ ! -f "$KEYSTORE" ]; then
     -dname "CN=SafeTouch Bar Prototype, OU=OpenSource, O=Community, L=TH, S=TH, C=TH"
 fi
 
-OUT_APK="$PROJ_DIR/SafeTouchBar-v0.6.apk"
+OUT_APK="$PROJ_DIR/SafeTouchBar-v0.7.apk"
 "$BUILD_TOOLS/apksigner" sign \
   --ks "$KEYSTORE" --ks-key-alias safetouch \
   --ks-pass pass:android --key-pass pass:android \

@@ -61,7 +61,7 @@ public class MainActivity extends Activity {
         root.setPadding(p, p, p, p);
 
         TextView title = new TextView(this);
-        title.setText("SafeTouch Bar (v0.6)");
+        title.setText("SafeTouch Bar (v0.7)");
         title.setTextSize(22f);
         title.setTextColor(0xFF1A212B);
         root.addView(title);
@@ -170,8 +170,15 @@ public class MainActivity extends Activity {
         btnRotation = makeActionButton("", 0xFF455A64);
         btnRotation.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) {
-                int next = (store.getRotationMode() + 1) % 5;
-                store.setRotationMode(next);
+                if (store.isRotationLocked()) {
+                    store.setRotationLocked(false);
+                    Toast.makeText(MainActivity.this, "ปลดล็อกแล้ว: กลับสู่โหมดหมุนจออัตโนมัติ", Toast.LENGTH_SHORT).show();
+                } else {
+                    int next = (store.getRotationMode() == DeadZoneStore.ROT_FULL_SENSOR)
+                            ? DeadZoneStore.ROT_SYSTEM
+                            : DeadZoneStore.ROT_FULL_SENSOR;
+                    store.setRotationMode(next);
+                }
                 notifyService();
                 refreshUi();
             }
@@ -265,15 +272,19 @@ public class MainActivity extends Activity {
                 : "ยังไม่ได้สแกน (กดปุ่มข้อ 2)");
         statusText.setText(sb.toString());
 
-        String rotLabel;
-        switch (store.getRotationMode()) {
-            case DeadZoneStore.ROT_FULL_SENSOR: rotLabel = "อัตโนมัติ 4 ทิศ (รวมกลับหัว 180°)"; break;
-            case DeadZoneStore.ROT_REVERSE_LANDSCAPE: rotLabel = "ล็อกแนวนอนกลับหัว 180°"; break;
-            case DeadZoneStore.ROT_PORTRAIT: rotLabel = "ล็อกแนวตั้ง"; break;
-            case DeadZoneStore.ROT_LANDSCAPE: rotLabel = "ล็อกแนวนอนปกติ 0°"; break;
-            default: rotLabel = "ตามระบบปกติ"; break;
+        GradientDrawable rotBg = new GradientDrawable();
+        rotBg.setCornerRadius(dp(10));
+        if (store.isRotationLocked()) {
+            rotBg.setColor(0xFF0288D1);
+            btnRotation.setText("สถานะหมุนจอ: ล็อกค้างไว้อยู่ (แตะเพื่อปลดล็อก / หรือกดค้าง ↻ 1 วิ)");
+        } else if (store.getRotationMode() == DeadZoneStore.ROT_FULL_SENSOR) {
+            rotBg.setColor(0xFF455A64);
+            btnRotation.setText("โหมดหมุนจอ: อัตโนมัติ 4 ทิศ (แตะ ↻ หมุน / กดค้าง ↻ 1 วิ ล็อกจอ)");
+        } else {
+            rotBg.setColor(0xFF455A64);
+            btnRotation.setText("โหมดหมุนจอ: ตามระบบเครื่อง (แตะ ↻ หมุน / กดค้าง ↻ 1 วิ ล็อกจอ)");
         }
-        btnRotation.setText("โหมดหมุนจอ (Rotation): " + rotLabel);
+        btnRotation.setBackground(rotBg);
 
         int eo = store.getEdgeOverride();
         String edgeLabel = (eo == DeadZoneStore.EDGE_AUTO)

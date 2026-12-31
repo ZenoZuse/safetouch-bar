@@ -15,14 +15,19 @@ import android.graphics.PixelFormat;
 import android.graphics.Point;
 import android.graphics.RectF;
 import android.graphics.drawable.GradientDrawable;
+import android.hardware.SensorManager;
 import android.hardware.display.DisplayManager;
 import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.SystemClock;
 import android.provider.Settings;
 import android.util.TypedValue;
 import android.view.Display;
 import android.view.Gravity;
+import android.view.HapticFeedbackConstants;
+import android.view.MotionEvent;
+import android.view.OrientationEventListener;
 import android.view.Surface;
 import android.view.View;
 import android.view.WindowManager;
@@ -32,10 +37,13 @@ import android.widget.TextView;
 import android.widget.Toast;
 
 /**
- * Core SafeTouch Bar AccessibilityService (v0.6):
+ * Core SafeTouch Bar AccessibilityService (v0.7):
  * 1. Smart Auto-Relocating Navigation Bar with anti-trap dead-zone avoidance.
- * 2. 1-Tap Instant Screen Rotation (checks real current orientation and rotates immediately;
- *    long-press returns to 4-way Auto Sensor).
+ * 2. Smart Auto-Rotate + 1-Second Hold Rotation Lock:
+ *    - Short tap ↻ rotates immediately WITHOUT permanently locking: physically turning/tilting the
+ *      device automatically returns to 4-way full-sensor auto-rotate.
+ *    - Hold ↻ for 1 second toggles hard Orientation Lock on the current screen angle, turning
+ *      the ↻ button vibrant sky-blue (with glowing amber charging feedback while holding).
  * 3. Cinema Auto-Hide Mode (collapses to single subtle button + hides dead-zone mask after 4s).
  * 4. Smart Keyboard-Aware Mask (auto-shows translucent dead-zone overlay while typing, zero text reading).
  * 5. Manual Pin Mask (long-press ⊕ or tap ▣ to pin/unpin dead-zone overlay for Captive Portals).
@@ -60,17 +68,37 @@ public class SafeTouchService extends AccessibilityService {
     private DeadZoneMaskView maskView;
     private LinearLayout navBarView;
     private View rotationHelperView;
+    private WindowManager.LayoutParams rotationHelperLp;
 
     private boolean pausedForScan = false;
     private boolean collapsed = true;
     private boolean maskPinned = false;
     private boolean keyboardMaskActive = false;
     private int lastRotation = -1;
-    private int appliedRotationMode = -999;
+    private int appliedOrientation = Integer.MIN_VALUE;
     private int currentActiveEdge = DeadZoneStore.EDGE_BOTTOM;
+
+    // Temporary unlocked rotation state: auto-releases back to FULL_SENSOR when device is physically tilted
+    private int tempOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED;
+    private boolean liveLockedActive = false;
+    private OrientationEventListener orientationListener;
+    private boolean tapQuadrantInitialized = false;
+    private int tapPhysicalQuadrant = -1;
+    private long tapTimestampMs = 0L;
+    private int candidateQuadrant = -1;
+    private long candidateSinceMs = 0L;
+
+    // 1-second hold tracking for the Rotate button
+    private TextView activeRotateBtn = null;
+    private boolean rotateHoldTriggered = false;
+    private boolean rotateTouchCancelled = false;
 
     private static final long AUTO_COLLAPSE_DELAY_MS = 4000L;
     private static final long KEYBOARD_MASK_TIMEOUT_MS = 5500L;
+    private static final long ROTATE_HOLD_FEEDBACK_MS = 220L;
+    private static final long ROTATE_HOLD_LOCK_MS = 1000L;
+    private static final long SENSOR_INIT_GRACE_MS = 400L;
+    private static final long SENSOR_STABLE_RELEASE_MS = 450L;
 
     private final Runnable autoCollapseRunnable = new Runnable() {
         @Override
@@ -89,6 +117,31 @@ public class SafeTouchService extends AccessibilityService {
                 keyboardMaskActive = false;
                 rebuildOverlays();
             }
+        }
+    };
+
+    private final Runnable rotateHoldFeedbackRunnable = new Runnable() {
+        @Override
+        public void run() {
+            if (!rotateTouchCancelled && !rotateHoldTriggered && activeRotateBtn != null) {
+                styleRotateButton(activeRotateBtn, true, store != null && store.isRotationLocked());
+                activeRotateBtn.setScaleX(1.12f);
+                activeRotateBtn.setScaleY(1.12f);
+            }
+        }
+    };
+
+    private final Runnable rotateHoldCompleteRunnable = new Runnable() {
+        @Override
+        public void run() {
+            if (rotateTouchCancelled || store == null) return;
+            rotateHoldTriggered = true;
+            if (activeRotateBtn != null) {
+                activeRotateBtn.setScaleX(1.0f);
+                activeRotateBtn.setScaleY(1.0f);
+                activeRotateBtn.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS);
+            }
+            toggleRotationLock();
         }
     };
 
@@ -118,6 +171,9 @@ public class SafeTouchService extends AccessibilityService {
                 removeOverlays();
             } else if (ACTION_REFRESH.equals(act)) {
                 pausedForScan = false;
+                if (store != null && !store.isRotationLocked()) {
+                    liveLockedActive = false;
+                }
                 rebuildOverlays();
             }
         }
@@ -132,6 +188,9 @@ public class SafeTouchService extends AccessibilityService {
         store = new DeadZoneStore(this);
         lastRotation = wm.getDefaultDisplay().getRotation();
         collapsed = store.isAutoHideMode();
+        liveLockedActive = false;
+
+        initOrientationListener();
 
         IntentFilter filter = new IntentFilter();
         filter.addAction(ACTION_REFRESH);
@@ -144,6 +203,89 @@ public class SafeTouchService extends AccessibilityService {
         displayManager.registerDisplayListener(displayListener, handler);
 
         rebuildOverlays();
+    }
+
+    private void initOrientationListener() {
+        orientationListener = new OrientationEventListener(this, SensorManager.SENSOR_DELAY_NORMAL) {
+            @Override
+            public void onOrientationChanged(int orientation) {
+                if (tempOrientation == ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+                        || store == null || store.isRotationLocked()) {
+                    disableOrientationWatcher();
+                    return;
+                }
+                long now = SystemClock.uptimeMillis();
+                int q = toPhysicalQuadrant(orientation);
+
+                // Record baseline physical orientation right after the user taps Rotate
+                if (!tapQuadrantInitialized) {
+                    if (q != -1) {
+                        tapPhysicalQuadrant = q;
+                        tapQuadrantInitialized = true;
+                    } else if (now - tapTimestampMs >= SENSOR_INIT_GRACE_MS) {
+                        // Device was lying flat on a table when tapped
+                        tapPhysicalQuadrant = -1;
+                        tapQuadrantInitialized = true;
+                    }
+                    return;
+                }
+
+                // Ignore flat/hysteresis zone while waiting for a real physical tilt
+                if (q == -1 || q == tapPhysicalQuadrant) {
+                    candidateQuadrant = -1;
+                    candidateSinceMs = 0L;
+                    return;
+                }
+
+                // Device tilted into a different physical quadrant: confirm steady for 450ms then release!
+                if (q != candidateQuadrant) {
+                    candidateQuadrant = q;
+                    candidateSinceMs = now;
+                } else if (now - candidateSinceMs >= SENSOR_STABLE_RELEASE_MS) {
+                    releaseTemporaryRotationToAuto();
+                }
+            }
+        };
+    }
+
+    private static int toPhysicalQuadrant(int deg) {
+        if (deg == OrientationEventListener.ORIENTATION_UNKNOWN || deg < 0) return -1;
+        if (deg >= 330 || deg <= 30) return 0;
+        if (deg >= 60 && deg <= 120) return 1;
+        if (deg >= 150 && deg <= 210) return 2;
+        if (deg >= 240 && deg <= 300) return 3;
+        return -1; // hysteresis dead-band between quadrants
+    }
+
+    private void armOrientationWatcher() {
+        tapQuadrantInitialized = false;
+        tapPhysicalQuadrant = -1;
+        candidateQuadrant = -1;
+        candidateSinceMs = 0L;
+        tapTimestampMs = SystemClock.uptimeMillis();
+        if (orientationListener != null && orientationListener.canDetectOrientation()) {
+            orientationListener.enable();
+        }
+    }
+
+    private void disableOrientationWatcher() {
+        candidateQuadrant = -1;
+        candidateSinceMs = 0L;
+        if (orientationListener != null) {
+            try { orientationListener.disable(); } catch (Exception ignored) {}
+        }
+    }
+
+    private void releaseTemporaryRotationToAuto() {
+        tempOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED;
+        disableOrientationWatcher();
+        handler.post(new Runnable() {
+            @Override
+            public void run() {
+                applyRotationHelper();
+                sendBroadcast(new Intent(ACTION_STATUS_CHANGED).setPackage(getPackageName()));
+            }
+        });
     }
 
     @Override
@@ -204,14 +346,22 @@ public class SafeTouchService extends AccessibilityService {
         super.onDestroy();
         sRunning = false;
         sLastPlacementSummary = "ปิดอยู่";
+        cancelRotateHoldRunnables();
         handler.removeCallbacks(autoCollapseRunnable);
         handler.removeCallbacks(hideKeyboardMaskRunnable);
+        disableOrientationWatcher();
         try { unregisterReceiver(controlReceiver); } catch (Exception ignored) {}
         try {
             if (displayManager != null) displayManager.unregisterDisplayListener(displayListener);
         } catch (Exception ignored) {}
         removeOverlays();
         removeRotationHelper();
+    }
+
+    private void cancelRotateHoldRunnables() {
+        handler.removeCallbacks(rotateHoldFeedbackRunnable);
+        handler.removeCallbacks(rotateHoldCompleteRunnable);
+        activeRotateBtn = null;
     }
 
     private boolean canDrawOverlay() {
@@ -250,11 +400,6 @@ public class SafeTouchService extends AccessibilityService {
         display.getSize(size);
 
         boolean autoHide = store.isAutoHideMode();
-        // Show dead-zone mask when:
-        // - auto-hide is OFF, OR
-        // - bar is expanded, OR
-        // - user pinned the mask (long-press ⊕ / tap ▣), OR
-        // - user is actively typing on the keyboard (Smart Keyboard Mask)
         boolean shouldShowMask = store.isMaskEnabled()
                 && store.countDeadCells() > 0
                 && (!autoHide || !collapsed || maskPinned || keyboardMaskActive);
@@ -284,12 +429,15 @@ public class SafeTouchService extends AccessibilityService {
             DeadZoneStore.EdgePlacement placement = store.chooseBestPlacement(rotation, size.x, size.y);
             currentActiveEdge = placement.edge;
             int safePct = Math.round(placement.safeRatio * 100f);
-            String extra = maskPinned ? ", ปักหมุดจุดบอด" : (keyboardMaskActive ? ", โหมดคีย์บอร์ด" : (collapsed ? ", หดเก็บ" : ", ขยายอยู่"));
-            if (placement.autoFallback) {
-                extra += ", หนีจุดบอดอัตโนมัติ";
-            }
+            StringBuilder extra = new StringBuilder();
+            extra.append(store.isRotationLocked() ? ", ล็อกหมุนจอ" : ", หมุนอัตโนมัติ");
+            if (maskPinned) extra.append(", ปักหมุดจุดบอด");
+            else if (keyboardMaskActive) extra.append(", โหมดคีย์บอร์ด");
+            else extra.append(collapsed ? ", หดเก็บ" : ", ขยายอยู่");
+            if (placement.autoFallback) extra.append(", หนีจุดบอดอัตโนมัติ");
+
             sLastPlacementSummary = placement.getEdgeLabelThai()
-                    + " (ทัชติด " + safePct + "%, หมุน " + (rotation * 90) + "°" + extra + ")";
+                    + " (ทัชติด " + safePct + "%, จอ " + (rotation * 90) + "°" + extra + ")";
 
             navBarView = buildNavBar(placement.horizontal);
             WindowManager.LayoutParams blp = createBarLayoutParams(placement, size.x, size.y);
@@ -331,7 +479,6 @@ public class SafeTouchService extends AccessibilityService {
         int maxHorizShift = Math.max(0, (int) (screenW * 0.36f));
         int maxVertShift = Math.max(0, (int) (screenH * 0.36f));
 
-        // Anchor strictly to physical edge (LEFT/RIGHT/TOP/BOTTOM) centered in the verified touchable span
         switch (p.edge) {
             case DeadZoneStore.EDGE_TOP:
                 lp.gravity = Gravity.TOP | Gravity.CENTER_HORIZONTAL;
@@ -368,6 +515,8 @@ public class SafeTouchService extends AccessibilityService {
     }
 
     private LinearLayout buildNavBar(boolean horizontal) {
+        boolean rotLocked = store != null && store.isRotationLocked();
+
         LinearLayout bar = new LinearLayout(this);
         bar.setOrientation(horizontal ? LinearLayout.HORIZONTAL : LinearLayout.VERTICAL);
         bar.setGravity(Gravity.CENTER);
@@ -377,11 +526,17 @@ public class SafeTouchService extends AccessibilityService {
         GradientDrawable bg = new GradientDrawable();
         bg.setColor(0xD91A212B);
         bg.setCornerRadius(dp(24));
-        bg.setStroke(dp(maskPinned ? 2 : 1), maskPinned ? 0xFFFF9800 : 0x55FFFFFF);
+        if (maskPinned) {
+            bg.setStroke(dp(2), 0xFFFF9800);
+        } else if (rotLocked) {
+            bg.setStroke(dp(2), 0xFF29B6F6);
+        } else {
+            bg.setStroke(dp(1), 0x55FFFFFF);
+        }
         bar.setBackground(bg);
 
         if (collapsed) {
-            bar.setAlpha(maskPinned ? 0.85f : 0.58f);
+            bar.setAlpha((maskPinned || rotLocked) ? 0.85f : 0.58f);
             int cPad = dp(4);
             bar.setPadding(cPad, cPad, cPad, cPad);
             TextView pill = makeIconButton(maskPinned ? "▣" : "⊕", "แตะเพื่อขยายเมนู / กดค้างเพื่อปักหมุดจุดบอด",
@@ -430,16 +585,64 @@ public class SafeTouchService extends AccessibilityService {
             }
         }));
 
-        // 1-Tap Instant Rotate (Long-press returns to 4-Way Auto Sensor)
-        TextView btnRotate = makeIconButton("↻", "หมุนจอทันที (กดค้าง=อัตโนมัติ 4 ทิศ)", new View.OnClickListener() {
-            @Override public void onClick(View v) { instantRotateOneTap(); }
-        });
-        btnRotate.setOnLongClickListener(new View.OnLongClickListener() {
-            @Override public boolean onLongClick(View v) {
-                store.setRotationMode(DeadZoneStore.ROT_FULL_SENSOR);
-                Toast.makeText(SafeTouchService.this, "โหมดหมุนจอ: อัตโนมัติ 4 ทิศ", Toast.LENGTH_SHORT).show();
-                rebuildOverlays();
-                return true;
+        // Smart Rotate button:
+        // - Short tap (< 1s): rotate immediately without locking (auto-releases back to auto-rotate on tilt)
+        // - Hold 1 second: lock/unlock current screen orientation (distinct Sky-Blue highlight while locked)
+        final TextView btnRotate = makeIconButton("↻", "แตะ=หมุนจอ (หมุนอัตโนมัติต่อได้) / กดค้าง 1 วิ=ล็อก-ปลดล็อกหน้าจอ", null);
+        styleRotateButton(btnRotate, false, rotLocked);
+        final int slopPx = dp(32);
+        btnRotate.setOnTouchListener(new View.OnTouchListener() {
+            @Override
+            public boolean onTouch(View v, MotionEvent event) {
+                int action = event.getActionMasked();
+                if (action == MotionEvent.ACTION_DOWN) {
+                    // Pause 4s auto-collapse while user is holding the button for 3 seconds!
+                    handler.removeCallbacks(autoCollapseRunnable);
+                    cancelRotateHoldRunnables();
+                    activeRotateBtn = btnRotate;
+                    rotateHoldTriggered = false;
+                    rotateTouchCancelled = false;
+                    handler.postDelayed(rotateHoldFeedbackRunnable, ROTATE_HOLD_FEEDBACK_MS);
+                    handler.postDelayed(rotateHoldCompleteRunnable, ROTATE_HOLD_LOCK_MS);
+                    return true;
+                } else if (action == MotionEvent.ACTION_MOVE) {
+                    if (!rotateTouchCancelled && !rotateHoldTriggered) {
+                        float x = event.getX();
+                        float y = event.getY();
+                        if (x < -slopPx || x > v.getWidth() + slopPx
+                                || y < -slopPx || y > v.getHeight() + slopPx) {
+                            rotateTouchCancelled = true;
+                            cancelRotateHoldRunnables();
+                            btnRotate.setScaleX(1.0f);
+                            btnRotate.setScaleY(1.0f);
+                            styleRotateButton(btnRotate, false, store != null && store.isRotationLocked());
+                            scheduleAutoCollapse();
+                        }
+                    }
+                    return true;
+                } else if (action == MotionEvent.ACTION_UP) {
+                    boolean wasTriggered = rotateHoldTriggered;
+                    boolean wasCancelled = rotateTouchCancelled;
+                    cancelRotateHoldRunnables();
+                    btnRotate.setScaleX(1.0f);
+                    btnRotate.setScaleY(1.0f);
+                    styleRotateButton(btnRotate, false, store != null && store.isRotationLocked());
+                    if (!wasTriggered && !wasCancelled) {
+                        handleRotateShortTap();
+                    } else {
+                        scheduleAutoCollapse();
+                    }
+                    return true;
+                } else if (action == MotionEvent.ACTION_CANCEL) {
+                    rotateTouchCancelled = true;
+                    cancelRotateHoldRunnables();
+                    btnRotate.setScaleX(1.0f);
+                    btnRotate.setScaleY(1.0f);
+                    styleRotateButton(btnRotate, false, store != null && store.isRotationLocked());
+                    scheduleAutoCollapse();
+                    return true;
+                }
+                return false;
             }
         });
         bar.addView(btnRotate);
@@ -471,6 +674,26 @@ public class SafeTouchService extends AccessibilityService {
         return bar;
     }
 
+    private void styleRotateButton(TextView tv, boolean holdingCharging, boolean locked) {
+        GradientDrawable bg = new GradientDrawable();
+        bg.setCornerRadius(dp(18));
+        if (holdingCharging) {
+            // Warm amber charging glow while holding 0.4s..3.0s
+            bg.setColor(0xCCFFB300);
+            bg.setStroke(dp(2), 0xFFFFFFFF);
+            tv.setTextColor(0xFF1A212B);
+        } else if (locked) {
+            // Distinct vibrant Sky-Blue color clearly showing orientation is locked on this angle
+            bg.setColor(0xE60288D1);
+            bg.setStroke(dp(2), 0xFF81D4FA);
+            tv.setTextColor(Color.WHITE);
+        } else {
+            bg.setColor(0x28FFFFFF);
+            tv.setTextColor(Color.WHITE);
+        }
+        tv.setBackground(bg);
+    }
+
     private TextView makeIconButton(String symbol, String desc, View.OnClickListener listener) {
         TextView tv = new TextView(this);
         tv.setText(symbol);
@@ -488,7 +711,9 @@ public class SafeTouchService extends AccessibilityService {
         btnBg.setColor(0x28FFFFFF);
         btnBg.setCornerRadius(dp(18));
         tv.setBackground(btnBg);
-        tv.setOnClickListener(listener);
+        if (listener != null) {
+            tv.setOnClickListener(listener);
+        }
         return tv;
     }
 
@@ -502,28 +727,86 @@ public class SafeTouchService extends AccessibilityService {
     }
 
     /**
-     * Checks the ACTUAL current screen orientation and rotates immediately on the VERY FIRST TAP:
-     * Landscape 0° -> Reverse Landscape 180° -> Portrait 90° -> Landscape 0°.
+     * Short tap on ↻:
+     * - If locked: keep locked and remind user to hold 3 seconds to unlock.
+     * - If unlocked: immediately rotate to the next orientation temporarily, and arm the sensor
+     *   listener so physically tilting the device automatically restores 4-way auto-rotate.
      */
-    private void instantRotateOneTap() {
-        int curRot = wm.getDefaultDisplay().getRotation();
-        int nextMode;
-        String label;
-        if (curRot == Surface.ROTATION_0) {
-            nextMode = DeadZoneStore.ROT_REVERSE_LANDSCAPE;
-            label = "หมุนจอ: แนวนอนกลับหัว 180°";
-        } else if (curRot == Surface.ROTATION_180) {
-            nextMode = DeadZoneStore.ROT_PORTRAIT;
-            label = "หมุนจอ: แนวตั้ง";
-        } else {
-            nextMode = DeadZoneStore.ROT_LANDSCAPE;
-            label = "หมุนจอ: แนวนอนปกติ 0°";
+    private void handleRotateShortTap() {
+        if (store.isRotationLocked()) {
+            Toast.makeText(this, "ล็อกหน้าจอค้างไว้อยู่ (กดค้าง ↻ 1 วิ เพื่อปลดล็อก)", Toast.LENGTH_SHORT).show();
+            scheduleAutoCollapse();
+            return;
         }
-        store.setRotationMode(nextMode);
-        // Force re-apply helper even if saved mode happened to equal nextMode
-        appliedRotationMode = -999;
-        Toast.makeText(this, label, Toast.LENGTH_SHORT).show();
+
+        Display display = wm.getDefaultDisplay();
+        int curRot = display.getRotation();
+        Point size = new Point();
+        display.getSize(size);
+        boolean isLandscape = size.x >= size.y;
+
+        int nextOrientation;
+        String label;
+        if (isLandscape) {
+            if (curRot == Surface.ROTATION_0 || curRot == Surface.ROTATION_90) {
+                nextOrientation = ActivityInfo.SCREEN_ORIENTATION_REVERSE_LANDSCAPE;
+                label = "แนวนอนกลับหัว 180°";
+            } else {
+                nextOrientation = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT;
+                label = "แนวตั้ง";
+            }
+        } else {
+            nextOrientation = ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE;
+            label = "แนวนอนปกติ";
+        }
+
+        tempOrientation = nextOrientation;
+        armOrientationWatcher();
+        Toast.makeText(this, "หมุนจอ: " + label + " (หมุนเครื่องอัตโนมัติต่อได้ / กดค้าง 1 วิ เพื่อล็อก)", Toast.LENGTH_SHORT).show();
         rebuildOverlays();
+    }
+
+    /**
+     * Called after holding ↻ continuously for 1 second:
+     * Locks the exact current screen orientation (turning ↻ vibrant sky-blue) or unlocks back to auto-rotate.
+     */
+    private void toggleRotationLock() {
+        boolean nowLocked = !store.isRotationLocked();
+        if (nowLocked) {
+            int savedFallback = (tempOrientation != ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED)
+                    ? tempOrientation
+                    : computeExplicitCurrentOrientation();
+            store.setLockedOrientation(savedFallback);
+            store.setRotationLocked(true);
+            tempOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED;
+            liveLockedActive = true;
+            disableOrientationWatcher();
+            Toast.makeText(this, "ล็อกหน้าจอค้างไว้ทิศนี้แล้ว (กดค้าง ↻ 1 วิ เพื่อปลดล็อก)", Toast.LENGTH_SHORT).show();
+        } else {
+            store.setRotationLocked(false);
+            tempOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED;
+            liveLockedActive = false;
+            disableOrientationWatcher();
+            Toast.makeText(this, "ปลดล็อกแล้ว: หมุนจออัตโนมัติ", Toast.LENGTH_SHORT).show();
+        }
+        rebuildOverlays();
+    }
+
+    private int computeExplicitCurrentOrientation() {
+        Display display = wm.getDefaultDisplay();
+        int rot = display.getRotation();
+        Point size = new Point();
+        display.getSize(size);
+        boolean isLandscape = size.x >= size.y;
+        if (isLandscape) {
+            return (rot == Surface.ROTATION_0 || rot == Surface.ROTATION_90)
+                    ? ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE
+                    : ActivityInfo.SCREEN_ORIENTATION_REVERSE_LANDSCAPE;
+        } else {
+            return (rot == Surface.ROTATION_0 || rot == Surface.ROTATION_270)
+                    ? ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+                    : ActivityInfo.SCREEN_ORIENTATION_REVERSE_PORTRAIT;
+        }
     }
 
     private void cycleSafeEdge() {
@@ -544,56 +827,69 @@ public class SafeTouchService extends AccessibilityService {
         rebuildOverlays();
     }
 
+    private int resolveTargetOrientation() {
+        if (store.isRotationLocked()) {
+            // While locking live in-session, SCREEN_ORIENTATION_LOCKED holds the EXACT current rotation on any phone/tablet
+            return liveLockedActive
+                    ? ActivityInfo.SCREEN_ORIENTATION_LOCKED
+                    : store.getLockedOrientation();
+        }
+        if (tempOrientation != ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED) {
+            return tempOrientation;
+        }
+        if (store.getRotationMode() == DeadZoneStore.ROT_FULL_SENSOR) {
+            return ActivityInfo.SCREEN_ORIENTATION_FULL_SENSOR;
+        }
+        return ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED;
+    }
+
     private void applyRotationHelper() {
         if (!canDrawOverlay()) {
             removeRotationHelper();
             return;
         }
-        int mode = store.getRotationMode();
-        if (mode == appliedRotationMode) {
+        int target = resolveTargetOrientation();
+        if (target == ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED) {
+            removeRotationHelper();
             return;
         }
-        removeRotationHelper();
-        appliedRotationMode = mode;
-        if (mode == DeadZoneStore.ROT_SYSTEM) return;
-
-        int orientation;
-        switch (mode) {
-            case DeadZoneStore.ROT_FULL_SENSOR:
-                orientation = ActivityInfo.SCREEN_ORIENTATION_FULL_SENSOR;
-                break;
-            case DeadZoneStore.ROT_REVERSE_LANDSCAPE:
-                orientation = ActivityInfo.SCREEN_ORIENTATION_REVERSE_LANDSCAPE;
-                break;
-            case DeadZoneStore.ROT_PORTRAIT:
-                orientation = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT;
-                break;
-            case DeadZoneStore.ROT_LANDSCAPE:
-                orientation = ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE;
-                break;
-            default:
-                return;
+        if (rotationHelperView != null && target == appliedOrientation) {
+            return;
         }
 
-        // Use 1x1 px TYPE_PHONE / TYPE_APPLICATION_OVERLAY so WindowManager always obeys orientation after reboot
+        // Update existing 1x1 overlay in-place (zero gap/flicker when locking or releasing to FULL_SENSOR)
+        if (rotationHelperView != null && rotationHelperLp != null) {
+            rotationHelperLp.screenOrientation = target;
+            try {
+                wm.updateViewLayout(rotationHelperView, rotationHelperLp);
+                appliedOrientation = target;
+                return;
+            } catch (Exception ignored) {
+                removeRotationHelper();
+            }
+        }
+
         rotationHelperView = new View(this);
-        WindowManager.LayoutParams lp = new WindowManager.LayoutParams(
+        rotationHelperLp = new WindowManager.LayoutParams(
                 1, 1,
                 getInteractiveOverlayType(),
                 WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
                         | WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
                 PixelFormat.TRANSLUCENT);
-        lp.gravity = Gravity.TOP | Gravity.LEFT;
-        lp.screenOrientation = orientation;
+        rotationHelperLp.gravity = Gravity.TOP | Gravity.LEFT;
+        rotationHelperLp.screenOrientation = target;
         try {
-            wm.addView(rotationHelperView, lp);
+            wm.addView(rotationHelperView, rotationHelperLp);
+            appliedOrientation = target;
         } catch (Exception ignored) {
             rotationHelperView = null;
-            appliedRotationMode = -999;
+            rotationHelperLp = null;
+            appliedOrientation = Integer.MIN_VALUE;
         }
     }
 
     private void removeOverlays() {
+        cancelRotateHoldRunnables();
         if (maskView != null) {
             try { wm.removeView(maskView); } catch (Exception ignored) {}
             maskView = null;
@@ -605,7 +901,8 @@ public class SafeTouchService extends AccessibilityService {
     }
 
     private void removeRotationHelper() {
-        appliedRotationMode = -999;
+        appliedOrientation = Integer.MIN_VALUE;
+        rotationHelperLp = null;
         if (rotationHelperView != null) {
             try { wm.removeView(rotationHelperView); } catch (Exception ignored) {}
             rotationHelperView = null;
