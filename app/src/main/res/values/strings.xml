@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">SafeTouch Bar</string>
+    <string name="service_name">SafeTouch Bar (Smart Nav)</string>
+    <string name="service_description">แถบปุ่มนำทางอัจฉริยะที่ย้ายหลบจุดบอดทัชสกรีนอัตโนมัติ (ออฟไลน์ 100% ไม่เก็บข้อมูล)</string>
+</resources>
